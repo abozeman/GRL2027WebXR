@@ -1,11 +1,17 @@
+using System;
 using Fusion;
 using UnityEngine;
 using UnityEngine.Playables;
 using UnityEngine.Rendering;
 using Racing.Playables;
+using TMPro;
 
 public class RaceAnimationController : NetworkBehaviour
 {
+    public const string HouseAIBenchmarkBanner = "HOUSE AI (1.5 m/s) SETTING TARGET TIME";
+    public const string YourTurnBeatGhostBanner = "YOUR TURN — RACE THE AI GHOST!";
+    public const string QueuedUpNextBanner = "UP NEXT — QUEUED FOR YOUR RUN";
+
     [System.Serializable]
     public struct RaceStateBools : INetworkStruct
     {
@@ -23,6 +29,23 @@ public class RaceAnimationController : NetworkBehaviour
     // The exact Fusion simulation time when the server changed the race state
     [Networked] public double StateStartTime { get; set; }
 
+    // Multi-Turn RL-First Race Flow status (byte-for-byte Fusion contract match with GRL2027)
+    [Networked] public int ActiveTurnIndex { get; set; }
+    [Networked] public int ActiveDriverPlayerId { get; set; }
+    [Networked] public NetworkBool IsAITurn { get; set; }
+
+    /// <summary>
+    /// Client-only event fired whenever ActiveTurnIndex, ActiveDriverPlayerId, or IsAITurn changes.
+    /// Signature: (activeTurnIndex, activeDriverPlayerId, isAITurn, formattedBannerText).
+    /// </summary>
+    public event Action<int, int, bool, string> OnTurnStatusChanged;
+
+    /// <summary>
+    /// Static client-only convenience event for HUD widgets not directly bound to a specific controller instance.
+    /// Signature: (sourceController, activeTurnIndex, activeDriverPlayerId, isAITurn, formattedBannerText).
+    /// </summary>
+    public static event Action<RaceAnimationController, int, int, bool, string> OnAnyTurnStatusChanged;
+
     private ChangeDetector _changes;
 
     [Header("Timeline Orchestrator")]
@@ -31,6 +54,9 @@ public class RaceAnimationController : NetworkBehaviour
     [Header("Dynamic Race Graph & Start Lights")]
     [SerializeField] private DynamicRaceGraphManager _dynamicRaceGraphManager;
     [SerializeField] private StartLightLiftController _startLightLiftController;
+
+    [Header("Optional Client Turn Banner HUD")]
+    [SerializeField] private TMP_Text _turnStatusBannerText;
 
     [Header("Pre-Race Timing Floor")]
     [Tooltip("Minimum enforced Pre-Race duration in seconds (always clamped to at least 15.0s).")]
@@ -55,7 +81,66 @@ public class RaceAnimationController : NetworkBehaviour
     private double _lastAppliedStateStartTime = -1.0;
     private bool _lastApplyHadControllers;
 
+    // Client turn-status change tracking
+    private bool _hasAppliedTurnStatus;
+    private int _lastAppliedTurnIndex = -1;
+    private int _lastAppliedDriverPlayerId = int.MinValue;
+    private bool _lastAppliedIsAITurn;
+
     public int EffectivePreRaceSeconds => _preRaceSecs;
+
+    public bool IsLocalPlayersTurn =>
+        Object != null
+        && Object.IsValid
+        && !IsAITurn
+        && Runner != null
+        && Runner.LocalPlayer != PlayerRef.None
+        && ActiveDriverPlayerId == Runner.LocalPlayer.PlayerId;
+
+    public string CurrentTurnBannerText => GetTurnBannerTextForLocalPlayer();
+
+    public string GetTurnBannerTextForLocalPlayer()
+    {
+        if (Object == null || !Object.IsValid)
+        {
+            return string.Empty;
+        }
+
+        if (IsAITurn)
+        {
+            return HouseAIBenchmarkBanner;
+        }
+
+        if (Runner != null && Runner.LocalPlayer != PlayerRef.None && ActiveDriverPlayerId == Runner.LocalPlayer.PlayerId)
+        {
+            return YourTurnBeatGhostBanner;
+        }
+
+        if (ActiveDriverPlayerId >= 0)
+        {
+            return GRLClientRole.IsSpectator
+                ? $"DRIVER #{ActiveDriverPlayerId} RACING THE AI GHOST..."
+                : QueuedUpNextBanner;
+        }
+
+        return string.Empty;
+    }
+
+    /// <summary>
+    /// Server-side entry point matching GRL2027 contract when a turn starts (Turn 0 = RL_AI, Turn 1..N = HUMAN).
+    /// </summary>
+    public void SetTurnStatus(int turnIndex, int driverPlayerId, bool isAITurn)
+    {
+        if (Runner == null || !Runner.IsServer || Object == null || !Object.IsValid || !HasStateAuthority)
+        {
+            return;
+        }
+
+        ActiveTurnIndex = Mathf.Max(0, turnIndex);
+        ActiveDriverPlayerId = driverPlayerId;
+        IsAITurn = isAITurn;
+        Debug.Log($"[RaceAnimationController] Replicated turn status -> Turn={ActiveTurnIndex}, DriverPlayerId={ActiveDriverPlayerId}, IsAITurn={IsAITurn}");
+    }
 
     private void OnValidate()
     {
@@ -64,12 +149,17 @@ public class RaceAnimationController : NetworkBehaviour
 
     public override void Spawned()
     {
+        Debug.Log($"[Fusion Attach] {name} Spawned! IsValid={Object.IsValid} HasInputAuth={Object.HasInputAuthority}");
         _changes = GetChangeDetector(ChangeDetector.Source.SnapshotFrom);
         _hasAppliedState = false;
         _lastAppliedPhase = RacePhase.None;
         _lastAppliedFinalCountdown = false;
         _lastAppliedStateStartTime = -1.0;
         _lastApplyHadControllers = false;
+        _hasAppliedTurnStatus = false;
+        _lastAppliedTurnIndex = -1;
+        _lastAppliedDriverPlayerId = int.MinValue;
+        _lastAppliedIsAITurn = false;
 
         // Retrieve the dynamic phase durations assigned by the session and enforce the Pre-Race floor
         double requestedPreRace = _preRaceSecs;
@@ -87,7 +177,19 @@ public class RaceAnimationController : NetworkBehaviour
 
         Debug.Log($"[RaceAnimationController] Loaded Dynamic Phase Durations -> PreRace: {_preRaceSecs}s (requested={requestedPreRace}s, floor={PlayableTimeMath.ClampPreRaceFloor(_minPreRaceDurationSeconds):F1}s) | Accept: {_acceptContestantsSecs}s | Countdown: {_countdownSecs}s");
 
-        // LATE JOINER CATCH: Evaluate immediately upon entering the room (client-side only)
+        if (Runner.IsServer)
+        {
+            if (HasStateAuthority)
+            {
+                ActiveTurnIndex = 0;
+                ActiveDriverPlayerId = -1;
+                IsAITurn = false;
+            }
+            return;
+        }
+
+        // LATE JOINER CATCH: Evaluate turn status and phase immediately upon entering the room (client-side only)
+        EvaluateTurnStatusForClient(forceNotify: true);
         EvaluateAndPlayCurrentState(force: true);
     }
 
@@ -98,6 +200,7 @@ public class RaceAnimationController : NetworkBehaviour
         if (Object == null || !Object.IsValid) return;
 
         bool changeDetected = false;
+        bool turnChanged = false;
         if (_changes != null)
         {
             foreach (string propertyName in _changes.DetectChanges(this))
@@ -106,8 +209,16 @@ public class RaceAnimationController : NetworkBehaviour
                 {
                     changeDetected = true;
                 }
+                else if (propertyName == nameof(ActiveTurnIndex)
+                    || propertyName == nameof(ActiveDriverPlayerId)
+                    || propertyName == nameof(IsAITurn))
+                {
+                    turnChanged = true;
+                }
             }
         }
+
+        EvaluateTurnStatusForClient(forceNotify: turnChanged);
 
         RacePhase resolvedPhase = ResolveHighestPriorityPhase(AnimationStates, out bool isFinalCountdown);
         bool stateMismatch = !_hasAppliedState
@@ -122,6 +233,52 @@ public class RaceAnimationController : NetworkBehaviour
         {
             EvaluateAndPlayCurrentState(force: changeDetected || stateMismatch);
         }
+    }
+
+    private void EvaluateTurnStatusForClient(bool forceNotify)
+    {
+        if (Runner == null || Runner.IsServer) return;
+        if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null) return;
+        if (Object == null || !Object.IsValid) return;
+
+        int currentTurn = ActiveTurnIndex;
+        int currentDriverId = ActiveDriverPlayerId;
+        bool currentIsAI = IsAITurn;
+
+        if (!forceNotify
+            && _hasAppliedTurnStatus
+            && currentTurn == _lastAppliedTurnIndex
+            && currentDriverId == _lastAppliedDriverPlayerId
+            && currentIsAI == _lastAppliedIsAITurn)
+        {
+            return;
+        }
+
+        _hasAppliedTurnStatus = true;
+        _lastAppliedTurnIndex = currentTurn;
+        _lastAppliedDriverPlayerId = currentDriverId;
+        _lastAppliedIsAITurn = currentIsAI;
+
+        if (_dynamicRaceGraphManager == null)
+        {
+            _dynamicRaceGraphManager = FindComponentInOwnScene<DynamicRaceGraphManager>()
+                ?? FindAnyObjectByType<DynamicRaceGraphManager>(FindObjectsInactive.Include);
+        }
+
+        if (_dynamicRaceGraphManager != null)
+        {
+            _dynamicRaceGraphManager.SetActiveTurnIndex(currentTurn);
+        }
+
+        string bannerText = GetTurnBannerTextForLocalPlayer();
+        if (_turnStatusBannerText != null && !Application.isBatchMode)
+        {
+            _turnStatusBannerText.text = bannerText;
+            _turnStatusBannerText.gameObject.SetActive(!string.IsNullOrEmpty(bannerText));
+        }
+
+        OnTurnStatusChanged?.Invoke(currentTurn, currentDriverId, currentIsAI, bannerText);
+        OnAnyTurnStatusChanged?.Invoke(this, currentTurn, currentDriverId, currentIsAI, bannerText);
     }
 
     /// <summary>
@@ -213,26 +370,27 @@ public class RaceAnimationController : NetworkBehaviour
         if (_dynamicRaceGraphManager != null)
         {
             _dynamicRaceGraphManager.SetClockProvider(() => Runner != null ? Runner.SimulationTime : Time.timeAsDouble);
+            _dynamicRaceGraphManager.SetActiveTurnIndex(ActiveTurnIndex);
 
             switch (phase)
             {
                 case RacePhase.Scheduled:
-                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.Scheduled, StateStartTime, simTime);
+                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.Scheduled, StateStartTime, simTime, activeTurnIndex: ActiveTurnIndex);
                     break;
                 case RacePhase.PreRace:
-                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.PreRace, StateStartTime, simTime, _preRaceSecs);
+                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.PreRace, StateStartTime, simTime, _preRaceSecs, activeTurnIndex: ActiveTurnIndex);
                     break;
                 case RacePhase.AcceptingContestants:
-                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.AcceptingContestants, StateStartTime, simTime, _acceptContestantsSecs);
+                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.AcceptingContestants, StateStartTime, simTime, _acceptContestantsSecs, activeTurnIndex: ActiveTurnIndex);
                     break;
                 case RacePhase.Countdown:
-                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.Countdown, StateStartTime, simTime, _countdownSecs, isFinalCountdown: isFinalCountdown);
+                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.Countdown, StateStartTime, simTime, _countdownSecs, isFinalCountdown: isFinalCountdown, activeTurnIndex: ActiveTurnIndex);
                     break;
                 case RacePhase.InProgress:
-                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.InProgress, StateStartTime, simTime);
+                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.InProgress, StateStartTime, simTime, activeTurnIndex: ActiveTurnIndex);
                     break;
                 case RacePhase.Finished:
-                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.Finished, StateStartTime, simTime);
+                    _dynamicRaceGraphManager.ApplyPhaseState(RacePhase.Finished, StateStartTime, simTime, activeTurnIndex: ActiveTurnIndex);
                     break;
             }
             return true;

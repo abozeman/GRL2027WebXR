@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using Assets.GRL.Scripts.Player;
 using Assets.Scripts.Cars;
+using Racing.Playables;
 using System.Reflection;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -61,10 +63,14 @@ public class DynamicCameraFollow : MonoBehaviour
 
     private bool _isHeadless;
     private bool _inProgressFollowActive;
+    private bool _driverTurnLockActive;
+    private Transform _driverTurnCar;
     private Transform _vehiclePoolRoot;
     private Transform _trackVisualsRoot;
     private Transform _resolvedXrRigRoot;
     private Camera _activeCamera;
+    private PostDrawCameraFramingController _cachedPostDrawCamera;
+    private float _nextDriverAuthorityScanTime;
 
     // Entry blend state from start-line pose
     private bool _isBlendingEntry;
@@ -82,7 +88,8 @@ public class DynamicCameraFollow : MonoBehaviour
 
     private readonly List<Transform> _activeCarBuffer = new List<Transform>(16);
 
-    public bool IsInProgressFollowActive => _inProgressFollowActive;
+    public bool IsInProgressFollowActive => _inProgressFollowActive || _driverTurnLockActive;
+    public bool IsDriverTurnLockActive => _driverTurnLockActive;
 
     private void Awake()
     {
@@ -149,12 +156,70 @@ public class DynamicCameraFollow : MonoBehaviour
     }
 
     /// <summary>
+    /// Immediately switches the camera behind the local player's SimCar_0 facing forward toward the start lights
+    /// the instant InputAuthority transfers to Runner.LocalPlayer on their turn (Turn 1+).
+    /// </summary>
+    public void EnterDriverBehindCarStartCamera(Transform driverCar, bool snapImmediate = true)
+    {
+        if (_isHeadless || driverCar == null) return;
+
+        _driverTurnLockActive = true;
+        _driverTurnCar = driverCar;
+        targetVehicle = driverCar;
+        _inProgressFollowActive = true;
+        _activeCamera = ResolveActiveCamera();
+        _resolvedXrRigRoot = null;
+        _hasLastTargetPos = false;
+        _isBlendingEntry = false;
+        _entryBlendElapsed = entryBlendDurationSeconds;
+
+        // Suppress track-center pre-race framing so it never fights the behind-SimCar_0 driver camera
+        if (_cachedPostDrawCamera == null)
+        {
+            _cachedPostDrawCamera = FindAnyObjectByType<PostDrawCameraFramingController>(FindObjectsInactive.Include);
+        }
+        if (_cachedPostDrawCamera != null)
+        {
+            _cachedPostDrawCamera.SuppressPreRaceAutoTriggers();
+        }
+
+        // Initialize heading strictly along SimCar_0.forward so the camera sits behind the car facing the start lights
+        Vector3 carForward = driverCar.forward;
+        carForward.y = 0f;
+        if (carForward.sqrMagnitude > 0.0001f)
+        {
+            _smoothedChaseHeading = carForward.normalized;
+            _hasChaseHeading = true;
+        }
+
+        if (snapImmediate && !GRL.BroadcastCamera.NascarBroadcastDirector.IsControllingCamera)
+        {
+            Transform camTransform = GetActiveCameraTransform();
+            if (camTransform != null)
+            {
+                bool xrActive = IsXrRigFollowActive(camTransform, out Transform xrRigRoot);
+                StepFollow(dt: 0.016f, snapImmediate: true, camTransform: camTransform, xrActive: xrActive, xrRigRoot: xrRigRoot);
+            }
+        }
+
+        Debug.Log($"[DynamicCameraFollow] Driver InputAuthority acquired -> camera switched behind '{driverCar.name}' facing start lights (snap={snapImmediate}).");
+    }
+
+    public void ExitDriverBehindCarStartCamera()
+    {
+        _driverTurnLockActive = false;
+        _driverTurnCar = null;
+    }
+
+    /// <summary>
     /// Exits IN_PROGRESS dynamic car follow cleanly (e.g. on PRE_RACE / reset) so pre-race
     /// camera framing has unobstructed control for the next race cycle.
     /// </summary>
     public void StopInProgressFollow(bool clearTarget = true)
     {
         _inProgressFollowActive = false;
+        _driverTurnLockActive = false;
+        _driverTurnCar = null;
         _isBlendingEntry = false;
         _hasChaseHeading = false;
         _hasLastTargetPos = false;
@@ -169,14 +234,17 @@ public class DynamicCameraFollow : MonoBehaviour
     {
         if (_isHeadless) return;
 
+        // Detect instant Turn 1+ local InputAuthority transfer on SimCar_0 (even during Countdown before IN_PROGRESS)
+        SyncDriverTurnAuthorityCamera();
+
         // Yield cleanly whenever the Pure Spectator NASCAR Broadcast Director is controlling the camera
         if (GRL.BroadcastCamera.NascarBroadcastDirector.IsControllingCamera)
         {
             return;
         }
 
-        // Activate automatically if an external script manually sets targetVehicle, or when IN_PROGRESS follow is active
-        if (!_inProgressFollowActive && targetVehicle == null)
+        // Activate automatically if an external script manually sets targetVehicle, or when driver turn / IN_PROGRESS follow is active
+        if (!_inProgressFollowActive && !_driverTurnLockActive && targetVehicle == null)
         {
             return;
         }
@@ -186,6 +254,64 @@ public class DynamicCameraFollow : MonoBehaviour
 
         bool xrActive = IsXrRigFollowActive(camTransform, out Transform xrRigRoot);
         StepFollow(Time.deltaTime, snapImmediate: false, camTransform: camTransform, xrActive: xrActive, xrRigRoot: xrRigRoot);
+    }
+
+    private void SyncDriverTurnAuthorityCamera()
+    {
+        if (GRLClientRole.IsSpectator)
+        {
+            if (_driverTurnLockActive)
+            {
+                ExitDriverBehindCarStartCamera();
+            }
+            return;
+        }
+
+        Transform localDriverCar = null;
+        if (PlayerInputProvider.TryGetLocalActiveDriverCar(out Transform providerCar))
+        {
+            localDriverCar = providerCar;
+        }
+        else if (_driverTurnCar != null && HasLocalNonAiAuthority(_driverTurnCar))
+        {
+            localDriverCar = _driverTurnCar;
+        }
+        else if (Time.unscaledTime >= _nextDriverAuthorityScanTime)
+        {
+            _nextDriverAuthorityScanTime = Time.unscaledTime + 0.25f;
+            CarState[] states = FindObjectsByType<CarState>(FindObjectsInactive.Exclude);
+            for (int i = 0; i < states.Length; i++)
+            {
+                if (states[i] != null && HasLocalNonAiAuthority(states[i].transform))
+                {
+                    localDriverCar = states[i].transform;
+                    break;
+                }
+            }
+        }
+
+        if (localDriverCar != null)
+        {
+            if (!_driverTurnLockActive || _driverTurnCar != localDriverCar)
+            {
+                EnterDriverBehindCarStartCamera(localDriverCar, snapImmediate: true);
+            }
+        }
+        else if (_driverTurnLockActive)
+        {
+            ExitDriverBehindCarStartCamera();
+        }
+    }
+
+    private static bool HasLocalNonAiAuthority(Transform carTransform)
+    {
+        if (carTransform == null || !carTransform.gameObject.activeInHierarchy) return false;
+        CarState cs = carTransform.GetComponent<CarState>();
+        if (cs == null || cs.Object == null || !cs.Object.IsValid) return false;
+        if (!cs.IsActive || !cs.Object.HasInputAuthority) return false;
+        CarInputManagerLive inputMgr = carTransform.GetComponent<CarInputManagerLive>();
+        if (inputMgr != null && inputMgr.Object != null && inputMgr.Object.IsValid && inputMgr.IsAIControlled) return false;
+        return true;
     }
 
     private Camera ResolveActiveCamera()
@@ -364,8 +490,8 @@ public class DynamicCameraFollow : MonoBehaviour
             }
         }
 
-        // Priority: Local InputAuthority Live Car -> Any Live Car -> Sim Car -> Ghost Car -> Any Active Car
-        Transform chosen = localPlayerLiveCar ?? bestLiveCar ?? bestSimCar ?? bestGhostCar ?? fallbackActiveCar;
+        // Priority: Local InputAuthority Car (SimCar_0 or LiveCar) -> Active SimCar -> Any Live Car -> Ghost Car -> Any Active Car
+        Transform chosen = localPlayerLiveCar ?? bestSimCar ?? bestLiveCar ?? bestGhostCar ?? fallbackActiveCar;
         if (chosen != null)
         {
             if (targetVehicle != chosen)
@@ -400,17 +526,28 @@ public class DynamicCameraFollow : MonoBehaviour
             RegisterActiveTransform(carTransform);
             if (fallbackActiveCar == null) fallbackActiveCar = carTransform;
 
-            if (car.GetComponent<LiveCarSpawnManager>() != null)
+            CarInputManagerLive carInputMgr = car.GetComponent<CarInputManagerLive>();
+            bool isCarAiControlled = carInputMgr != null && carInputMgr.Object != null && carInputMgr.Object.IsValid && carInputMgr.IsAIControlled;
+            bool isLocalOwnedNonAi = car.Object != null
+                && car.Object.IsValid
+                && car.Object.HasInputAuthority
+                && !isCarAiControlled;
+
+            if (isLocalOwnedNonAi && localPlayerLiveCar == null)
             {
-                if (bestLiveCar == null) bestLiveCar = carTransform;
-                if (localPlayerLiveCar == null && car.Object != null && car.Object.IsValid && car.Object.HasInputAuthority)
+                localPlayerLiveCar = carTransform;
+            }
+
+            if (car.GetComponent<SimulatedCarSpawnManager>() != null)
+            {
+                if (bestSimCar == null || string.Equals(car.name, "SimCar_0", StringComparison.OrdinalIgnoreCase))
                 {
-                    localPlayerLiveCar = carTransform;
+                    bestSimCar = carTransform;
                 }
             }
-            else if (car.GetComponent<SimulatedCarSpawnManager>() != null)
+            else if (car.GetComponent<LiveCarSpawnManager>() != null)
             {
-                if (bestSimCar == null) bestSimCar = carTransform;
+                if (bestLiveCar == null) bestLiveCar = carTransform;
             }
             else if (car.GetComponent<GhostCarSpawnManager>() != null)
             {
@@ -457,10 +594,15 @@ public class DynamicCameraFollow : MonoBehaviour
         {
             Vector3 primaryPos = targetVehicle.position;
 
-            if (validCount > 1 && multiCarCentroidBlend > 0.001f)
+            // When the local player is driving their own car (e.g. Turn 1+ SimCar_0 racing the AI Ghost),
+            // keep the camera locked 100% on their own vehicle without drifting toward the Ghost Car.
+            bool localDrivingOwnCar = _driverTurnLockActive || HasLocalNonAiAuthority(targetVehicle);
+            float effectiveCentroidBlend = localDrivingOwnCar ? 0f : multiCarCentroidBlend;
+
+            if (validCount > 1 && effectiveCentroidBlend > 0.001f)
             {
                 Vector3 centroid = centroidSum / validCount;
-                focalWorldPos = Vector3.Lerp(primaryPos, centroid, multiCarCentroidBlend);
+                focalWorldPos = Vector3.Lerp(primaryPos, centroid, effectiveCentroidBlend);
                 packSpreadMeters = packBounds.size.magnitude;
             }
             else

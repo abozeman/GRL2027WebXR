@@ -447,6 +447,7 @@ namespace GRL.BroadcastCamera
         private NetworkRunner _cachedRunner;
         private float _runningClientElapsed;
         private bool _localPlayerHasCarInputAuthority;
+        private bool _hadLocalCarInputAuthority;
         private bool _isForcedChampionshipSpectator;
         private bool _loggedForcedSpectatorActivation;
         private bool _driverTvCamOptIn;
@@ -3957,6 +3958,12 @@ namespace GRL.BroadcastCamera
                 float score = car.Speed + (car.Speed > 0.10f ? 2.0f : 0f);
                 if (!car.IsGhost)
                 {
+                    // Prioritize SimCar_0 during Turn 0 (House AI) and multi-turn human runs so watch cameras lock cleanly onto SimCar_0
+                    if (string.Equals(car.Transform.name, "SimCar_0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        score += 5.0f;
+                    }
+
                     if (score > bestNonGhostScore)
                     {
                         bestNonGhostScore = score;
@@ -4064,6 +4071,30 @@ namespace GRL.BroadcastCamera
             return null;
         }
 
+        private bool IsAITurnActive()
+        {
+            if (raceAnimationController != null
+                && raceAnimationController.Object != null
+                && raceAnimationController.Object.IsValid
+                && raceAnimationController.IsAITurn)
+            {
+                return true;
+            }
+
+            for (int i = 0; i < _trackedCars.Count; i++)
+            {
+                TrackedCar tc = _trackedCars[i];
+                if (tc == null || tc.Transform == null) continue;
+                CarInputManagerLive inputMgr = tc.Transform.GetComponent<CarInputManagerLive>();
+                if (inputMgr != null && inputMgr.Object != null && inputMgr.Object.IsValid && inputMgr.IsAIControlled)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private void UpdateLocalAuthorityAndForcedSpectatorState(float dt)
         {
             NetworkRunner runner = ResolveActiveRunner();
@@ -4071,43 +4102,83 @@ namespace GRL.BroadcastCamera
             {
                 _runningClientElapsed = 0f;
                 _localPlayerHasCarInputAuthority = false;
+                _hadLocalCarInputAuthority = false;
                 _isForcedChampionshipSpectator = false;
                 return;
             }
 
             _runningClientElapsed += dt;
-            _localPlayerHasCarInputAuthority = HasLocalPlayerVehicleInputAuthority(runner);
+            bool isAiTurn = IsAITurnActive();
+            Transform localCarTransform = null;
+            bool hasLocalAuth = !isAiTurn && HasLocalPlayerVehicleInputAuthority(runner, out localCarTransform);
+            _localPlayerHasCarInputAuthority = hasLocalAuth;
 
             if (GRLClientRole.IsSpectator)
             {
                 _isForcedChampionshipSpectator = false;
+                _hadLocalCarInputAuthority = false;
                 return;
             }
 
             if (_localPlayerHasCarInputAuthority)
             {
-                // Local player owns a SimCar / LiveCar -> keep Broadcast Director OFF by default (driving chase camera active)
+                // Local player owns SimCar_0 / LiveCar -> immediately release Broadcast Director and switch camera behind SimCar_0 facing start lights
+                bool justAcquiredAuthority = !_hadLocalCarInputAuthority;
                 _isForcedChampionshipSpectator = false;
                 _loggedForcedSpectatorActivation = false;
-            }
-            else if (autoActivateWhenNoLocalCarAuthority && _runningClientElapsed >= forcedSpectatorGraceSeconds)
-            {
-                // Server Gatekeeper withheld a SimCar (e.g. championship or physical car race) -> auto-activate TV Broadcast Director
-                _isForcedChampionshipSpectator = true;
-                if (!_loggedForcedSpectatorActivation)
+
+                if (justAcquiredAuthority)
                 {
-                    _loggedForcedSpectatorActivation = true;
-                    Debug.Log(
-                        $"[NascarBroadcastDirector] LocalPlayer ({runner.LocalPlayer}) has no spawned vehicle with HasInputAuthority after " +
-                        $"{forcedSpectatorGraceSeconds:F1}s -> auto-activating Forced Championship Spectator broadcast mode.");
+                    _driverTvCamOptIn = false;
+                    ReleaseCameraControl();
+                    RefreshHudVisibilityAndState(force: true);
+
+                    if (DynamicCameraFollow.Instance != null && localCarTransform != null)
+                    {
+                        DynamicCameraFollow.Instance.EnterDriverBehindCarStartCamera(localCarTransform, snapImmediate: true);
+                    }
+
+                    Debug.Log($"[NascarBroadcastDirector] SimCar_0 InputAuthority transferred to LocalPlayer ({runner.LocalPlayer}) -> released broadcast camera to behind-car driver view.");
                 }
             }
+            else if (autoActivateWhenNoLocalCarAuthority)
+            {
+                // During Turn 0 (House AI) or while another player is driving (!SimCar_0.HasInputAuthority),
+                // engage broadcast watch immediately on AI/active turns (or after grace delay otherwise) so browser/mobile players watch SimCar_0 cleanly.
+                bool activeMultiTurnWatch = isAiTurn
+                    || (raceAnimationController != null
+                        && raceAnimationController.Object != null
+                        && raceAnimationController.Object.IsValid
+                        && (raceAnimationController.ActiveTurnIndex >= 1 || raceAnimationController.ActiveDriverPlayerId >= 0));
+
+                if (activeMultiTurnWatch || _runningClientElapsed >= forcedSpectatorGraceSeconds)
+                {
+                    _isForcedChampionshipSpectator = true;
+                    if (!_loggedForcedSpectatorActivation)
+                    {
+                        _loggedForcedSpectatorActivation = true;
+                        int activeTurnForLog = (raceAnimationController != null
+                            && raceAnimationController.Object != null
+                            && raceAnimationController.Object.IsValid)
+                            ? raceAnimationController.ActiveTurnIndex
+                            : 0;
+                        Debug.Log(
+                            $"[NascarBroadcastDirector] LocalPlayer ({runner.LocalPlayer}) watching Turn {activeTurnForLog} " +
+                            $"(isAiTurn={isAiTurn}, no local HasInputAuthority) -> activating watch broadcast mode following SimCar_0.");
+                    }
+                }
+            }
+
+            _hadLocalCarInputAuthority = _localPlayerHasCarInputAuthority;
         }
 
-        private bool HasLocalPlayerVehicleInputAuthority(NetworkRunner runner)
+        private bool HasLocalPlayerVehicleInputAuthority(NetworkRunner runner, out Transform localCarTransform)
         {
-            if (PlayerInputProvider.HasLocalActiveCarInputAuthority)
+            localCarTransform = null;
+
+            if (PlayerInputProvider.TryGetLocalActiveDriverCar(out Transform providerCar))
             {
+                localCarTransform = providerCar;
                 return true;
             }
 
@@ -4121,6 +4192,9 @@ namespace GRL.BroadcastCamera
                 bool ownsInput = cs.Object.HasInputAuthority || (localPlayer != PlayerRef.None && cs.Object.InputAuthority == localPlayer);
                 if (ownsInput && cs.IsActive)
                 {
+                    CarInputManagerLive inputMgr = cs.GetComponent<CarInputManagerLive>();
+                    if (inputMgr != null && inputMgr.Object != null && inputMgr.Object.IsValid && inputMgr.IsAIControlled) continue;
+                    localCarTransform = cs.transform;
                     return true;
                 }
             }
@@ -4134,7 +4208,14 @@ namespace GRL.BroadcastCamera
                 if (ownsInput && sc.gameObject.activeInHierarchy)
                 {
                     CarState cs = sc.GetComponent<CarState>();
-                    if (cs == null || cs.IsActive) return true;
+                    CarInputManagerLive inputMgr = sc.GetComponent<CarInputManagerLive>();
+                    bool isActiveOk = cs == null || (cs.Object != null && cs.Object.IsValid && cs.IsActive);
+                    bool isAiControlled = inputMgr != null && inputMgr.Object != null && inputMgr.Object.IsValid && inputMgr.IsAIControlled;
+                    if (isActiveOk && !isAiControlled)
+                    {
+                        localCarTransform = sc.transform;
+                        return true;
+                    }
                 }
             }
 
@@ -4147,7 +4228,14 @@ namespace GRL.BroadcastCamera
                 if (ownsInput && lc.gameObject.activeInHierarchy)
                 {
                     CarState cs = lc.GetComponent<CarState>();
-                    if (cs == null || cs.IsActive) return true;
+                    CarInputManagerLive inputMgr = lc.GetComponent<CarInputManagerLive>();
+                    bool isActiveOk = cs == null || (cs.Object != null && cs.Object.IsValid && cs.IsActive);
+                    bool isAiControlled = inputMgr != null && inputMgr.Object != null && inputMgr.Object.IsValid && inputMgr.IsAIControlled;
+                    if (isActiveOk && !isAiControlled)
+                    {
+                        localCarTransform = lc.transform;
+                        return true;
+                    }
                 }
             }
 

@@ -23,7 +23,7 @@ public class GhostCarSpawnManager : NetworkBehaviour
 
     private void SyncMetadata()
     {
-        if (_carData == null || Object == null || !Object.IsValid) return;
+        if (_carData == null || Object == null || !Object.IsValid || _carData.Object == null || !_carData.Object.IsValid) return;
 
         _levelId = _carData.LevelId;
         _colorId = _carData.ColorId;

@@ -1013,8 +1013,13 @@ namespace GRL.Diagnostics
                 _raceAnimationController = FindInOwnScene<RaceAnimationController>();
             }
 
-            bool isInProgress = _raceAnimationController != null && _raceAnimationController.AnimationStates.IsInProgress;
-            bool isPreRace = _raceAnimationController != null && _raceAnimationController.AnimationStates.IsPreRace;
+            if (_raceAnimationController == null || _raceAnimationController.Object == null || !_raceAnimationController.Object.IsValid)
+            {
+                return;
+            }
+
+            bool isInProgress = _raceAnimationController.AnimationStates.IsInProgress;
+            bool isPreRace = _raceAnimationController.AnimationStates.IsPreRace;
 
             if (autoResetOnNewRace)
             {
@@ -1063,10 +1068,10 @@ namespace GRL.Diagnostics
             for (int i = 0; i < states.Length; i++)
             {
                 CarState st = states[i];
-                if (st == null || !st.gameObject.activeInHierarchy || !st.IsActive) continue;
+                if (st == null || !st.gameObject.activeInHierarchy || st.Object == null || !st.Object.IsValid || !st.IsActive) continue;
 
                 var data = st.GetComponent<CarDataNetwork>();
-                string vid = data != null ? data.Vid : string.Empty;
+                string vid = (data != null && data.Object != null && data.Object.IsValid) ? data.Vid : string.Empty;
 
                 if (CarState.IsGhostVehicle(vid, vehicleType: 1, objectName: st.name))
                 {

@@ -97,18 +97,26 @@ namespace GRL.EditorTools
             // 1. Single-Thumb 2D Circular Virtual Joystick (300x300 ring, anchored at Bottom-Right (-220, 220) by default)
             RectTransform joystickAnchorRt = CreateCircularJoystick(controlsRt, fontAsset, out SingleThumbCircularJoystick circularJoystick);
 
-            // 2. Live Mid-Race Handedness Switcher Pill at Top-Center
+            // 2. Live Mid-Race Handedness Switcher Pill below the Top-Center Turn Status Banner
             Button handednessBtn = CreateHandednessToggle(
                 controlsRt,
                 fontAsset,
                 out Image handednessImg,
                 out TextMeshProUGUI handednessLabel);
 
-            // 3. Non-blocking Portrait Orientation Banner ("Rotate phone sideways") positioned cleanly below the top switcher pill
+            // 3. Top-Center Multi-Turn Status Banner ("HOUSE AI (1.5 m/s) SETTING TARGET TIME" / "UP NEXT — QUEUED FOR YOUR RUN" / "YOUR TURN — RACE THE AI GHOST!")
+            GameObject turnStatusBanner = CreateTurnStatusBanner(
+                safeAreaRt,
+                fontAsset,
+                out Image turnStatusBg,
+                out TextMeshProUGUI turnStatusLabel);
+            turnStatusBanner.SetActive(false);
+
+            // 4. Non-blocking Portrait Orientation Banner ("Rotate phone sideways") positioned cleanly below the switcher pill
             GameObject rotateBanner = CreateRotatePhoneBanner(safeAreaRt, fontAsset);
             rotateBanner.SetActive(false);
 
-            // 4. Tiny Desktop PC corner [Touch UI] QA Toggle Button
+            // 5. Tiny Desktop PC corner [Touch UI] QA Toggle Button
             Button desktopToggleBtn = CreateDesktopTouchToggle(
                 safeAreaRt,
                 fontAsset,
@@ -129,6 +137,9 @@ namespace GRL.EditorTools
             hudSo.FindProperty("desktopTouchToggleButton").objectReferenceValue = desktopToggleBtn;
             hudSo.FindProperty("desktopTouchToggleImage").objectReferenceValue = desktopToggleImg;
             hudSo.FindProperty("desktopTouchToggleLabel").objectReferenceValue = desktopToggleLabel;
+            hudSo.FindProperty("turnStatusBannerRoot").objectReferenceValue = turnStatusBanner;
+            hudSo.FindProperty("turnStatusBannerBackground").objectReferenceValue = turnStatusBg;
+            hudSo.FindProperty("turnStatusBannerLabel").objectReferenceValue = turnStatusLabel;
             hudSo.FindProperty("forceShowInEditor").boolValue = false;
             hudSo.FindProperty("requireActiveLocalCarOnMobile").boolValue = true;
             hudSo.FindProperty("respectSafeArea").boolValue = true;
@@ -256,7 +267,7 @@ namespace GRL.EditorTools
             rt.anchorMin = new Vector2(0.5f, 1f);
             rt.anchorMax = new Vector2(0.5f, 1f);
             rt.pivot = new Vector2(0.5f, 1f);
-            rt.anchoredPosition = new Vector2(0f, -18f);
+            rt.anchoredPosition = new Vector2(0f, -80f);
             rt.sizeDelta = new Vector2(250f, 52f);
 
             bg = btnGo.AddComponent<Image>();
@@ -285,6 +296,37 @@ namespace GRL.EditorTools
             return btn;
         }
 
+        private static GameObject CreateTurnStatusBanner(
+            RectTransform parent,
+            TMP_FontAsset fontAsset,
+            out Image bg,
+            out TextMeshProUGUI label)
+        {
+            GameObject bannerGo = CreateNonBlockingContainer("TurnStatusBanner", parent);
+            RectTransform rt = bannerGo.GetComponent<RectTransform>();
+            rt.anchorMin = new Vector2(0.5f, 1f);
+            rt.anchorMax = new Vector2(0.5f, 1f);
+            rt.pivot = new Vector2(0.5f, 1f);
+            rt.anchoredPosition = new Vector2(0f, -16f);
+            rt.sizeDelta = new Vector2(720f, 54f);
+
+            bg = bannerGo.AddComponent<Image>();
+            bg.color = new Color(0.11f, 0.08f, 0.03f, 0.88f);
+            bg.raycastTarget = false;
+
+            label = CreateNonBlockingLabel(
+                "BannerLabel",
+                rt,
+                fontAsset,
+                WebXRMobileDriveHUD.TurnBannerHouseAI,
+                23f,
+                new Vector2(0.03f, 0.05f),
+                new Vector2(0.97f, 0.95f),
+                new Color(1.00f, 0.84f, 0.28f, 1.00f));
+
+            return bannerGo;
+        }
+
         private static GameObject CreateRotatePhoneBanner(RectTransform parent, TMP_FontAsset fontAsset)
         {
             GameObject bannerGo = CreateNonBlockingContainer("RotatePhoneBanner", parent);
@@ -292,7 +334,7 @@ namespace GRL.EditorTools
             rt.anchorMin = new Vector2(0.5f, 1f);
             rt.anchorMax = new Vector2(0.5f, 1f);
             rt.pivot = new Vector2(0.5f, 1f);
-            rt.anchoredPosition = new Vector2(0f, -84f);
+            rt.anchoredPosition = new Vector2(0f, -142f);
             rt.sizeDelta = new Vector2(560f, 56f);
 
             Image bg = bannerGo.AddComponent<Image>();

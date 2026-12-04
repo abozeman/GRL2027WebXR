@@ -16,6 +16,12 @@ namespace Assets.Scripts.Cars
         // so the vehicle stops racing immediately while clients enter "How I Get Better" replay.
         [Networked] public NetworkBool IsDrivingLocked { get; set; }
 
+        // Multi-Turn RL-First Race Flow (byte-for-byte Fusion contract match with GRL2027):
+        // - IsAIControlled == true on Turn 0 (House AI driving 1.5 m/s kinematic bicycle model)
+        // - MotionLocked == true during any race state other than IN_PROGRESS
+        [Networked] public NetworkBool IsAIControlled { get; set; }
+        [Networked] public NetworkBool MotionLocked { get; set; }
+
         public float CurrentSteeringInput => steeringInput;
         public float CurrentThrottleInput => throttleInput;
 
@@ -27,6 +33,30 @@ namespace Assets.Scripts.Cars
         public override void Spawned()
         {
             _carState = GetComponent<CarState>();
+        }
+
+        public void SetMotionLocked(bool locked)
+        {
+            if (Runner != null && !Runner.IsServer) return;
+
+            if (Object != null && Object.IsValid && HasStateAuthority)
+            {
+                MotionLocked = locked;
+                if (!locked)
+                {
+                    IsDrivingLocked = false;
+                }
+            }
+
+            if (locked)
+            {
+                steeringInput = 0f;
+                throttleInput = 0f;
+            }
+            else if (_carState != null)
+            {
+                _carState.ReleaseStartLineHold();
+            }
         }
 
         public void LockDrivingForPostRun()
@@ -49,10 +79,37 @@ namespace Assets.Scripts.Cars
             }
         }
 
+        public void ResetTurnControlState()
+        {
+            steeringInput = 0f;
+            throttleInput = 0f;
+            if (Object != null && Object.IsValid && HasStateAuthority)
+            {
+                IsAIControlled = false;
+                MotionLocked = false;
+                IsDrivingLocked = false;
+            }
+        }
+
         public override void FixedUpdateNetwork()
         {
-            // Ignore input while pooled/inactive, held at start-line staging, or locked post-run
-            if ((_carState != null && (!_carState.IsActive || _carState.IsHoldingAtStartLine)) || IsDrivingLocked)
+            if (Object == null || !Object.IsValid) return;
+            if (_carState == null) _carState = GetComponent<CarState>();
+
+            bool carStateValid = _carState != null && _carState.Object != null && _carState.Object.IsValid;
+
+            // Ignore input while pooled/inactive, motion-locked between turns, held at start-line staging, or locked post-run
+            if ((carStateValid && (!_carState.IsActive || _carState.IsHoldingAtStartLine))
+                || MotionLocked
+                || IsDrivingLocked)
+            {
+                steeringInput = 0f;
+                throttleInput = 0f;
+                return;
+            }
+
+            // AI turns never consume human input on clients or server
+            if (IsAIControlled)
             {
                 steeringInput = 0f;
                 throttleInput = 0f;

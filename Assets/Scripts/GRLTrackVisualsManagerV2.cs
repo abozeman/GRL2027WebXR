@@ -62,7 +62,7 @@ namespace Assets.Scripts.Managers
                 EnsureTrackVisualContainers();
 
                 // LATE-JOINER CATCH: Use our reliable NetworkBool without blocking coroutines
-                if (_trackDefinitionManager.IsTrackLoaded)
+                if (_trackDefinitionManager.Object != null && _trackDefinitionManager.Object.IsValid && _trackDefinitionManager.IsTrackLoaded)
                 {
                     m_trackDefinition = _trackDefinitionManager.GetTrackDefinition();
                     if (m_trackDefinition != null)

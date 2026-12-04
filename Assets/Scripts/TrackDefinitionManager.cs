@@ -105,6 +105,8 @@ public class TrackDefinitionManager : NetworkBehaviour, ITrackAPI
 
     public TrackDefinition GetTrackDefinition()
     {
+        if (Object == null || !Object.IsValid) return null;
+
         TrackDefinition trackDefinition = new TrackDefinition();
 
         if (ExteriorCoordinatesLength > 0)

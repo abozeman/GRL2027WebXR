@@ -69,6 +69,7 @@ namespace Racing.Playables
         private double _currentPhaseStartTime;
         private double _currentPhaseDuration;
         private bool _isFinalCountdown;
+        private int _activeTurnIndex;
 
         // Pre-Race sequence state (Draw -> Camera Framing + Music -> Start Lights Lift)
         private bool _preRaceSequenceActive;
@@ -90,10 +91,16 @@ namespace Racing.Playables
         public RacePhase CurrentPhase => _currentPhase;
         public double CurrentPhaseStartTime => _currentPhaseStartTime;
         public double CurrentPhaseDuration => _currentPhaseDuration;
+        public int ActiveTurnIndex => _activeTurnIndex;
         public bool PreRaceTrackDrawStarted => _preRaceTrackDrawStarted;
         public bool PreRaceCameraMoveStarted => _preRaceCameraMoveStarted;
         public bool PreRaceMusicStarted => _preRaceMusicStarted;
         public bool PreRaceLightsLiftStarted => _preRaceLightsLiftStarted;
+
+        public void SetActiveTurnIndex(int turnIndex)
+        {
+            _activeTurnIndex = Mathf.Max(0, turnIndex);
+        }
 
         public PostDrawCameraFramingController PostDrawCameraController
         {
@@ -219,7 +226,15 @@ namespace Racing.Playables
 
             if (_currentPhase == RacePhase.PreRace)
             {
-                TriggerTrackDraw(_preRaceStartTime, now, TrackDrawDurationSeconds);
+                if (_activeTurnIndex >= 1)
+                {
+                    // Multi-turn inter-turn transition: skip re-drawing the track when ActiveTurnIndex >= 1
+                    SetTrackDrawImmediate(1f);
+                }
+                else
+                {
+                    TriggerTrackDraw(_preRaceStartTime, now, TrackDrawDurationSeconds);
+                }
                 if (_preRaceCameraMoveStarted && postDrawCameraController != null)
                 {
                     postDrawCameraController.PlayOrSeekCameraMove(
@@ -344,9 +359,15 @@ namespace Racing.Playables
             double phaseStartTime,
             double currentClockTime,
             double? requestedPhaseDurationSeconds = null,
-            bool isFinalCountdown = false)
+            bool isFinalCountdown = false,
+            int activeTurnIndex = -1)
         {
             ResolveControllers();
+
+            if (activeTurnIndex >= 0)
+            {
+                _activeTurnIndex = activeTurnIndex;
+            }
 
             double effectiveDuration = ResolvePhaseDuration(phase, requestedPhaseDurationSeconds ?? 0.0);
             double elapsed = PlayableTimeMath.ComputeElapsed(phaseStartTime, currentClockTime);
@@ -362,6 +383,7 @@ namespace Racing.Playables
                 case RacePhase.None:
                 case RacePhase.Scheduled:
                     ResetCycle(immediate: true);
+                    _activeTurnIndex = 0;
                     _currentPhase = phase;
                     _currentPhaseStartTime = phaseStartTime;
                     break;
@@ -402,12 +424,27 @@ namespace Racing.Playables
 
                 case RacePhase.Countdown:
                     _preRaceSequenceActive = false;
+                    _preRaceTrackDrawStarted = true;
+                    // On inter-turn countdowns (ActiveTurnIndex >= 1), strictly skip re-drawing the track.
                     SetTrackDrawImmediate(1f);
 
+                    bool localDriverOwnsCar = Assets.GRL.Scripts.Player.PlayerInputProvider.HasLocalActiveCarInputAuthority;
                     if (postDrawCameraController != null)
                     {
                         postDrawCameraController.SuppressPreRaceAutoTriggers();
-                        postDrawCameraController.ExitInProgressCarFollow();
+                        if (!localDriverOwnsCar)
+                        {
+                            postDrawCameraController.ExitInProgressCarFollow();
+                            if (_activeTurnIndex >= 1)
+                            {
+                                _preRaceCameraMoveStarted = true;
+                                postDrawCameraController.PlayOrSeekCameraMove(
+                                    moveStartTime: currentClockTime - PostDrawCameraMoveDurationSeconds,
+                                    currentClockTime: currentClockTime,
+                                    durationOverride: PostDrawCameraMoveDurationSeconds,
+                                    triggerStartLightsLiftOnComplete: false);
+                            }
+                        }
                     }
 
                     // Keep lead-up music playing continuously through Countdown
@@ -535,11 +572,19 @@ namespace Racing.Playables
         {
             double elapsed = PlayableTimeMath.ComputeElapsed(_preRaceStartTime, currentClockTime);
 
-            // Step 1 (First action): Start animated track draw (_Draw_Amount 0 -> 1)
+            // Step 1 (First action): Start animated track draw (_Draw_Amount 0 -> 1) on Turn 0 only;
+            // skip re-drawing on inter-turn transitions when ActiveTurnIndex >= 1.
             if (!_preRaceTrackDrawStarted)
             {
                 _preRaceTrackDrawStarted = true;
-                TriggerTrackDraw(_preRaceStartTime, currentClockTime, TrackDrawDurationSeconds);
+                if (_activeTurnIndex >= 1)
+                {
+                    SetTrackDrawImmediate(1f);
+                }
+                else
+                {
+                    TriggerTrackDraw(_preRaceStartTime, currentClockTime, TrackDrawDurationSeconds);
+                }
             }
 
             // Step 2a (Immediately after track draw finishes): Smoothly move camera into track center facing start line & ~2x start lights

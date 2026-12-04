@@ -32,6 +32,7 @@ namespace Assets.Scripts.Cars
 
         public override void Spawned()
         {
+            Debug.Log($"[Fusion Attach] {name} Spawned! IsValid={Object.IsValid} HasInputAuth={Object.HasInputAuthority}");
             EnsureComponentArrays();
             _hasAppliedInitialState = false;
             // Apply initial snapshot state on clients (including late joiners).
@@ -88,13 +89,13 @@ namespace Assets.Scripts.Cars
         public bool IsActiveContestantSimCar(out string resolvedVid)
         {
             resolvedVid = string.Empty;
-            if (!IsActive) return false;
+            if (Object == null || !Object.IsValid || !IsActive) return false;
 
             var inputManager = GetComponent<CarInputManagerLive>();
-            if (inputManager == null || !inputManager.IsSimulated) return false;
+            if (inputManager == null || inputManager.Object == null || !inputManager.Object.IsValid || !inputManager.IsSimulated) return false;
 
             var carData = GetComponent<CarDataNetwork>();
-            string vid = carData != null ? carData.Vid : string.Empty;
+            string vid = (carData != null && carData.Object != null && carData.Object.IsValid) ? carData.Vid : string.Empty;
             if (string.IsNullOrWhiteSpace(vid))
             {
                 var pub = GetComponent<SimulatedCarTelemetryPublisher>();
@@ -126,6 +127,19 @@ namespace Assets.Scripts.Cars
             if (Object != null && Object.IsValid && Object.InputAuthority != PlayerRef.None)
             {
                 Object.RemoveInputAuthority();
+            }
+        }
+
+        /// <summary>
+        /// Releases legacy start-line hold flag on StateAuthority (matching GRL2027 CarState contract).
+        /// </summary>
+        public void ReleaseStartLineHold()
+        {
+            if (Object != null && Object.IsValid && !HasStateAuthority) return;
+
+            if (Object != null && Object.IsValid && HasStateAuthority)
+            {
+                IsHoldingAtStartLine = false;
             }
         }
 

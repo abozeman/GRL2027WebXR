@@ -1,6 +1,8 @@
 using System;
 using System.Runtime.InteropServices;
 using Assets.GRL.Scripts.Player;
+using Assets.Scripts.Cars;
+using Fusion;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -451,6 +453,25 @@ namespace Assets.Scripts.UI
     {
         private const string JoystickSidePrefsKey = "GRL_JoystickSide";
 
+        public const string TurnBannerHouseAI = "HOUSE AI (1.5 m/s) SETTING TARGET TIME";
+        public const string TurnBannerQueued = "UP NEXT — QUEUED FOR YOUR RUN";
+        public const string TurnBannerYourTurn = "YOUR TURN — RACE THE AI GHOST!";
+
+        private static readonly Color BannerBgAiColor = new Color(0.11f, 0.08f, 0.03f, 0.88f);
+        private static readonly Color BannerTextAiColor = new Color(1.00f, 0.84f, 0.28f, 1.00f);
+        private static readonly Color BannerBgQueuedColor = new Color(0.06f, 0.11f, 0.19f, 0.88f);
+        private static readonly Color BannerTextQueuedColor = new Color(0.68f, 0.89f, 1.00f, 1.00f);
+        private static readonly Color BannerBgYourTurnColor = new Color(0.05f, 0.20f, 0.12f, 0.92f);
+        private static readonly Color BannerTextYourTurnColor = new Color(0.32f, 1.00f, 0.62f, 1.00f);
+
+        private enum TurnHudMode
+        {
+            None = 0,
+            HouseAIWatch = 1,
+            QueuedWatch = 2,
+            LocalDriverTurn = 3
+        }
+
         public static WebXRMobileDriveHUD Instance { get; private set; }
         public static Vector2 CurrentDriveInput { get; private set; }
         public static bool HasActiveTouchInput { get; private set; }
@@ -483,6 +504,11 @@ namespace Assets.Scripts.UI
         [SerializeField] private Image desktopTouchToggleImage;
         [SerializeField] private TextMeshProUGUI desktopTouchToggleLabel;
 
+        [Header("Multi-Turn Status Banner (Top-Center)")]
+        [SerializeField] private GameObject turnStatusBannerRoot;
+        [SerializeField] private Image turnStatusBannerBackground;
+        [SerializeField] private TextMeshProUGUI turnStatusBannerLabel;
+
         private bool _isHeadless;
         private bool _isMobileBrowser;
         private bool _manualDesktopToggleOn;
@@ -492,6 +518,14 @@ namespace Assets.Scripts.UI
         private JoystickHandedness _handedness = JoystickHandedness.Right;
         private Rect _lastSafeArea;
         private Vector2Int _lastScreenSize;
+
+        // Cached multi-turn runtime references (zero per-frame scene searches)
+        private RaceAnimationController _raceAnimationController;
+        private CarState _simCar0State;
+        private CarInputManagerLive _simCar0Input;
+        private float _nextTurnRefResolveTime;
+        private TurnHudMode _lastTurnMode = TurnHudMode.None;
+        private bool _hadLocalTurnAuthority;
 
         public Vector2 CurrentDriveVector { get; private set; }
         public bool IsTouchControlsVisible => controlsContainer != null && controlsContainer.activeSelf;
@@ -524,6 +558,7 @@ namespace Assets.Scripts.UI
             }
 
             ApplyProceduralButtonSprites();
+            EnsureTurnStatusBanner();
             _isMobileBrowser = DetectMobileOrTouchDevice();
             IsMobileBrowserDetected = _isMobileBrowser;
             _handedness = LoadInitialHandedness();
@@ -709,10 +744,223 @@ namespace Assets.Scripts.UI
             {
                 desktopTouchToggleImage.sprite = WebXRCircularUiSprites.PillSprite;
             }
+            if (turnStatusBannerBackground != null)
+            {
+                turnStatusBannerBackground.sprite = WebXRCircularUiSprites.PillSprite;
+            }
+        }
+
+        private void EnsureTurnStatusBanner()
+        {
+            if (_isHeadless || turnStatusBannerRoot != null) return;
+
+            Transform parent = safeAreaRoot != null ? safeAreaRoot : transform;
+            GameObject bannerGo = new GameObject("TurnStatusBanner", typeof(RectTransform));
+            bannerGo.layer = 5;
+            bannerGo.transform.SetParent(parent, false);
+
+            RectTransform rt = bannerGo.GetComponent<RectTransform>();
+            rt.anchorMin = new Vector2(0.5f, 1f);
+            rt.anchorMax = new Vector2(0.5f, 1f);
+            rt.pivot = new Vector2(0.5f, 1f);
+            rt.anchoredPosition = new Vector2(0f, -16f);
+            rt.sizeDelta = new Vector2(720f, 54f);
+
+            Image bg = bannerGo.AddComponent<Image>();
+            bg.sprite = WebXRCircularUiSprites.PillSprite;
+            bg.color = BannerBgAiColor;
+            bg.raycastTarget = false;
+
+            GameObject textGo = new GameObject("BannerLabel", typeof(RectTransform));
+            textGo.layer = 5;
+            textGo.transform.SetParent(bannerGo.transform, false);
+            RectTransform textRt = textGo.GetComponent<RectTransform>();
+            textRt.anchorMin = Vector2.zero;
+            textRt.anchorMax = Vector2.one;
+            textRt.offsetMin = new Vector2(24f, 4f);
+            textRt.offsetMax = new Vector2(-24f, -4f);
+
+            TextMeshProUGUI label = textGo.AddComponent<TextMeshProUGUI>();
+            if (handednessToggleLabel != null && handednessToggleLabel.font != null)
+            {
+                label.font = handednessToggleLabel.font;
+            }
+            else if (TMP_Settings.defaultFontAsset != null)
+            {
+                label.font = TMP_Settings.defaultFontAsset;
+            }
+            label.text = string.Empty;
+            label.fontSize = 23f;
+            label.fontStyle = FontStyles.Bold;
+            label.color = BannerTextAiColor;
+            label.alignment = TextAlignmentOptions.Center;
+            label.raycastTarget = false;
+
+            turnStatusBannerRoot = bannerGo;
+            turnStatusBannerBackground = bg;
+            turnStatusBannerLabel = label;
+            turnStatusBannerRoot.SetActive(false);
+        }
+
+        private void ResolveTurnReferencesIfNeeded()
+        {
+            if (Time.unscaledTime < _nextTurnRefResolveTime
+                && _raceAnimationController != null
+                && _simCar0State != null)
+            {
+                return;
+            }
+
+            _nextTurnRefResolveTime = Time.unscaledTime + 0.5f;
+
+            if (_raceAnimationController == null)
+            {
+                _raceAnimationController = FindAnyObjectByType<RaceAnimationController>(FindObjectsInactive.Include);
+            }
+
+            if (_simCar0State == null)
+            {
+                CarState[] allCars = FindObjectsByType<CarState>(FindObjectsInactive.Include);
+                for (int i = 0; i < allCars.Length; i++)
+                {
+                    CarState candidate = allCars[i];
+                    if (candidate == null) continue;
+                    if (string.Equals(candidate.name, "SimCar_0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _simCar0State = candidate;
+                        _simCar0Input = candidate.GetComponent<CarInputManagerLive>();
+                        break;
+                    }
+                }
+            }
+            else if (_simCar0Input == null)
+            {
+                _simCar0Input = _simCar0State.GetComponent<CarInputManagerLive>();
+            }
+        }
+
+        private TurnHudMode EvaluateTurnHudMode(out string bannerText, out bool localHasDrivingAuthority)
+        {
+            ResolveTurnReferencesIfNeeded();
+
+            bool racValid = _raceAnimationController != null
+                && _raceAnimationController.Object != null
+                && _raceAnimationController.Object.IsValid;
+
+            bool sim0Valid = _simCar0State != null
+                && _simCar0State.Object != null
+                && _simCar0State.Object.IsValid;
+
+            bool isAiTurn = (racValid && _raceAnimationController.IsAITurn)
+                || (_simCar0Input != null && _simCar0Input.Object != null && _simCar0Input.Object.IsValid && _simCar0Input.IsAIControlled);
+
+            bool localOwnsSim0 = sim0Valid
+                && _simCar0State.Object.HasInputAuthority
+                && _simCar0State.IsActive
+                && !isAiTurn;
+
+            localHasDrivingAuthority = !GRLClientRole.IsSpectator
+                && !isAiTurn
+                && (localOwnsSim0 || PlayerInputProvider.HasLocalActiveCarInputAuthority);
+
+            if (isAiTurn)
+            {
+                bannerText = TurnBannerHouseAI;
+                return TurnHudMode.HouseAIWatch;
+            }
+
+            if (localHasDrivingAuthority)
+            {
+                bannerText = TurnBannerYourTurn;
+                return TurnHudMode.LocalDriverTurn;
+            }
+
+            // Another human driver is active (or SimCar_0 is active without local InputAuthority)
+            bool otherPlayerActive = (racValid && (_raceAnimationController.ActiveDriverPlayerId >= 0 || _raceAnimationController.ActiveTurnIndex >= 1))
+                || (sim0Valid && _simCar0State.IsActive && !_simCar0State.Object.HasInputAuthority);
+
+            if (otherPlayerActive)
+            {
+                if (GRLClientRole.IsSpectator)
+                {
+                    int driverId = racValid ? _raceAnimationController.ActiveDriverPlayerId : -1;
+                    bannerText = driverId >= 0
+                        ? $"DRIVER #{driverId} RACING THE AI GHOST"
+                        : "LIVE DRIVER RUN IN PROGRESS";
+                }
+                else
+                {
+                    bannerText = TurnBannerQueued;
+                }
+                return TurnHudMode.QueuedWatch;
+            }
+
+            bannerText = string.Empty;
+            return TurnHudMode.None;
+        }
+
+        private void ApplyTurnStatusBanner(TurnHudMode mode, string bannerText)
+        {
+            bool showBanner = mode != TurnHudMode.None && !string.IsNullOrEmpty(bannerText);
+            if (turnStatusBannerRoot == null)
+            {
+                if (showBanner) EnsureTurnStatusBanner();
+                else return;
+            }
+
+            if (turnStatusBannerRoot.activeSelf != showBanner)
+            {
+                turnStatusBannerRoot.SetActive(showBanner);
+            }
+
+            if (!showBanner) return;
+
+            if (turnStatusBannerLabel != null && turnStatusBannerLabel.text != bannerText)
+            {
+                turnStatusBannerLabel.text = bannerText;
+            }
+
+            if (mode != _lastTurnMode)
+            {
+                switch (mode)
+                {
+                    case TurnHudMode.HouseAIWatch:
+                        if (turnStatusBannerBackground != null) turnStatusBannerBackground.color = BannerBgAiColor;
+                        if (turnStatusBannerLabel != null) turnStatusBannerLabel.color = BannerTextAiColor;
+                        break;
+                    case TurnHudMode.QueuedWatch:
+                        if (turnStatusBannerBackground != null) turnStatusBannerBackground.color = BannerBgQueuedColor;
+                        if (turnStatusBannerLabel != null) turnStatusBannerLabel.color = BannerTextQueuedColor;
+                        break;
+                    case TurnHudMode.LocalDriverTurn:
+                        if (turnStatusBannerBackground != null) turnStatusBannerBackground.color = BannerBgYourTurnColor;
+                        if (turnStatusBannerLabel != null) turnStatusBannerLabel.color = BannerTextYourTurnColor;
+                        break;
+                }
+            }
         }
 
         private void RefreshVisibility()
         {
+            TurnHudMode turnMode = EvaluateTurnHudMode(out string bannerText, out bool localHasDrivingAuthority);
+            ApplyTurnStatusBanner(turnMode, bannerText);
+            bool showTurnBanner = turnMode != TurnHudMode.None && !string.IsNullOrEmpty(bannerText);
+
+            // On instant transition into local player's turn, unlock keyboard focus for WASD/Arrows immediately
+            if (localHasDrivingAuthority && !_hadLocalTurnAuthority)
+            {
+                ClearUiSelection();
+#if UNITY_WEBGL && !UNITY_EDITOR
+                if (!_isMobileBrowser)
+                {
+                    WebGLInput.captureAllKeyboardInput = true;
+                }
+#endif
+                Debug.Log("[WebXRMobileDriveHUD] Local InputAuthority acquired on SimCar_0 -> YOUR TURN driving controls active.");
+            }
+            _hadLocalTurnAuthority = localHasDrivingAuthority;
+            _lastTurnMode = turnMode;
+
             if (GRLClientRole.IsSpectator)
             {
                 if (controlsContainer != null && controlsContainer.activeSelf)
@@ -728,15 +976,19 @@ namespace Assets.Scripts.UI
                 {
                     desktopTouchToggleButton.gameObject.SetActive(false);
                 }
-                if (hudCanvas != null && hudCanvas.enabled)
+                if (hudCanvas != null && hudCanvas.enabled != showTurnBanner)
                 {
-                    hudCanvas.enabled = false;
+                    hudCanvas.enabled = showTurnBanner;
                 }
                 return;
             }
 
+            // During Turn 0 (House AI) or while another player is driving (!SimCar_0.HasInputAuthority),
+            // automatically hide touch steering/pedals so browser/mobile players watch SimCar_0 cleanly.
+            bool inWatchMode = turnMode == TurnHudMode.HouseAIWatch || turnMode == TurnHudMode.QueuedWatch;
+
             bool showTouchControls = false;
-            if (_urlForcedTouchOff)
+            if (_urlForcedTouchOff || inWatchMode)
             {
                 showTouchControls = false;
             }
@@ -746,7 +998,7 @@ namespace Assets.Scripts.UI
             }
             else if (_isMobileBrowser)
             {
-                showTouchControls = !requireActiveLocalCarOnMobile || PlayerInputProvider.HasLocalActiveCarInputAuthority;
+                showTouchControls = !requireActiveLocalCarOnMobile || localHasDrivingAuthority;
             }
 #if UNITY_EDITOR
             else if (forceShowInEditor)
@@ -768,6 +1020,15 @@ namespace Assets.Scripts.UI
                 rotatePhoneBanner.SetActive(showRotateBanner);
             }
 
+            if (desktopTouchToggleButton != null)
+            {
+                bool showDesktopToggle = !_isMobileBrowser && !inWatchMode;
+                if (desktopTouchToggleButton.gameObject.activeSelf != showDesktopToggle)
+                {
+                    desktopTouchToggleButton.gameObject.SetActive(showDesktopToggle);
+                }
+            }
+
             if (desktopTouchToggleLabel != null)
             {
                 desktopTouchToggleLabel.text = _manualDesktopToggleOn ? "[Touch UI: ON]" : "[Touch UI]";
@@ -775,7 +1036,10 @@ namespace Assets.Scripts.UI
 
             if (hudCanvas != null)
             {
-                bool needCanvas = showTouchControls || showRotateBanner || (desktopTouchToggleButton != null && desktopTouchToggleButton.gameObject.activeSelf);
+                bool needCanvas = showTouchControls
+                    || showRotateBanner
+                    || showTurnBanner
+                    || (desktopTouchToggleButton != null && desktopTouchToggleButton.gameObject.activeSelf);
                 if (hudCanvas.enabled != needCanvas)
                 {
                     hudCanvas.enabled = needCanvas;

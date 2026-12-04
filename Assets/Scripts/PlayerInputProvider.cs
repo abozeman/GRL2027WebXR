@@ -20,43 +20,64 @@ namespace Assets.GRL.Scripts.Player
         private static readonly HashSet<PlayerInputProvider> ActiveLocalAuthorityProviders = new HashSet<PlayerInputProvider>();
 
         /// <summary>
-        /// True whenever the local client owns InputAuthority on an active vehicle in the scene.
-        /// Used by WebXRMobileDriveHUD to automatically display touch pedals on phones/tablets.
+        /// True whenever the local client owns InputAuthority on an active, non-AI vehicle in the scene.
+        /// Used by WebXRMobileDriveHUD, DynamicCameraFollow, and NascarBroadcastDirector for instant
+        /// Turn 0 Watch -> Turn 1+ Drive switching.
         /// </summary>
-        public static bool HasLocalActiveCarInputAuthority
+        public static bool HasLocalActiveCarInputAuthority => TryGetLocalActiveDriverCar(out _);
+
+        /// <summary>
+        /// Resolves the active, non-AI vehicle Transform currently owned by Runner.LocalPlayer (e.g. SimCar_0).
+        /// </summary>
+        public static bool TryGetLocalActiveDriverCar(out Transform carTransform)
         {
-            get
+            carTransform = null;
+            if (GRLClientRole.IsSpectator)
             {
-                if (GRLClientRole.IsSpectator)
-                {
-                    return false;
-                }
-
-                foreach (PlayerInputProvider provider in ActiveLocalAuthorityProviders)
-                {
-                    if (provider == null || provider.Object == null || !provider.Object.IsValid || !provider.Object.HasInputAuthority)
-                    {
-                        continue;
-                    }
-
-                    if (provider._carState == null || provider._carState.IsActive)
-                    {
-                        return true;
-                    }
-                }
                 return false;
             }
+
+            foreach (PlayerInputProvider provider in ActiveLocalAuthorityProviders)
+            {
+                if (provider == null || provider.Object == null || !provider.Object.IsValid || !provider.Object.HasInputAuthority)
+                {
+                    continue;
+                }
+
+                if (provider._carState != null
+                    && provider._carState.Object != null
+                    && provider._carState.Object.IsValid
+                    && !provider._carState.IsActive)
+                {
+                    continue;
+                }
+
+                if (provider._inputManager != null
+                    && provider._inputManager.Object != null
+                    && provider._inputManager.Object.IsValid
+                    && provider._inputManager.IsAIControlled)
+                {
+                    continue;
+                }
+
+                carTransform = provider.transform;
+                return true;
+            }
+
+            return false;
         }
 
         private CarInput _carInput = new CarInput();
         private bool _callbacksRegistered;
         private CarState _carState;
+        private CarInputManagerLive _inputManager;
         public InputActionReference ERLLeftStick;
         public InputActionReference ERLRightStick;
 
         public override void Spawned()
         {
             _carState = GetComponent<CarState>();
+            _inputManager = GetComponent<CarInputManagerLive>();
             SyncInputCallbackRegistration();
         }
 
@@ -96,14 +117,23 @@ namespace Assets.GRL.Scripts.Player
                 return;
             }
 
-            if (Object.HasInputAuthority && !_callbacksRegistered)
+            if (_carState == null) _carState = GetComponent<CarState>();
+            if (_inputManager == null) _inputManager = GetComponent<CarInputManagerLive>();
+
+            bool isAiTurnOnThisCar = _inputManager != null
+                && _inputManager.Object != null
+                && _inputManager.Object.IsValid
+                && _inputManager.IsAIControlled;
+            bool shouldBeRegistered = Object.HasInputAuthority && !isAiTurnOnThisCar;
+
+            if (shouldBeRegistered && !_callbacksRegistered)
             {
                 Runner.AddCallbacks(this);
                 _callbacksRegistered = true;
                 ActiveLocalAuthorityProviders.Add(this);
                 Debug.Log($"[PlayerInputProvider] Registered input callbacks for '{name}' (InputAuthority={Object.InputAuthority}).");
             }
-            else if (!Object.HasInputAuthority && _callbacksRegistered)
+            else if (!shouldBeRegistered && _callbacksRegistered)
             {
                 UnregisterCallbacks(Runner);
             }
@@ -123,6 +153,11 @@ namespace Assets.GRL.Scripts.Player
         {
             if (GRLClientRole.IsSpectator) return;
             if (Object == null || !Object.IsValid || !Object.HasInputAuthority) return;
+            if (_inputManager != null && _inputManager.Object != null && _inputManager.Object.IsValid && _inputManager.IsAIControlled)
+            {
+                _carInput.carControlValue = Vector2.zero;
+                return;
+            }
 
             Vector2 inputVector = Vector2.zero;
 

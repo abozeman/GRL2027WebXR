@@ -81,9 +81,14 @@ MonoBehaviour:
     IsFinished:
       RawValue: 0
   _StateStartTime: 0
+  _ActiveTurnIndex: 0
+  _ActiveDriverPlayerId: 0
+  _IsAITurn:
+    RawValue: 0
   _sequenceDirector: {fileID: 0}
   _dynamicRaceGraphManager: {fileID: 0}
   _startLightLiftController: {fileID: 0}
+  _turnStatusBannerText: {fileID: 0}
   _minPreRaceDurationSeconds: 18
   _preRaceChunk: {fileID: 0}
   _acceptContestantsChunk: {fileID: 0}
